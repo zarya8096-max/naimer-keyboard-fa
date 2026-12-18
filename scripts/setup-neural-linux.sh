@@ -35,7 +35,10 @@ fi
 chmod +x "$SERVER_BIN"
 
 echo "2/3) دانلود مدل Qwen3-$MODEL_SIZE (GGUF فارسی‌دان)..."
-if [ "$MODEL_SIZE" = "1.7b" ]; then
+if [ "$MODEL_SIZE" = "4b" ]; then
+  MODEL_NAME="Qwen3-4B-Q4_K_M.gguf"
+  MODEL_URL="https://huggingface.co/Qwen/Qwen3-4B-GGUF/resolve/main/Qwen3-4B-Q4_K_M.gguf"
+elif [ "$MODEL_SIZE" = "1.7b" ]; then
   MODEL_NAME="Qwen3-1.7B-Q8_0.gguf"
   MODEL_URL="https://huggingface.co/Qwen/Qwen3-1.7B-GGUF/resolve/main/Qwen3-1.7B-Q8_0.gguf"
 else

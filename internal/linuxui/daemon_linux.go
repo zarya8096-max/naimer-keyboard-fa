@@ -140,9 +140,9 @@ func Run(cfg config.Config, dec *decoder.Decoder, opts Options) error {
 	_ = config.Save(cfg)
 
 	if !opts.Quiet {
-		vN, bN, tN, bwN, skN := dec.Stats()
-		fmt.Printf("Naimer FA (Linux) | layout=%s | injector=%s | devices=%d | V=%d bi=%d tri=%d bwd=%d skip=%d\n",
-			dec.Layout().Name, inj.Mode(), len(openFiles), vN, bN, tN, bwN, skN)
+		vN, bN, tN, f4N, bbN, btN, skN := dec.Stats()
+		fmt.Printf("Naimer FA (Linux) | layout=%s | injector=%s | devices=%d | V=%d bi=%d tri=%d 4g=%d bbi=%d btri=%d skip=%d\n",
+			dec.Layout().Name, inj.Mode(), len(openFiles), vN, bN, tN, f4N, bbN, btN, skN)
 		fmt.Println("دو بار Alt سمت راست (Right Alt) را بزنید تا کیبورد فعال/غیرفعال شود. خروج: Ctrl+C")
 	}
 

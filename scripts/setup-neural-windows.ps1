@@ -3,8 +3,8 @@
 # در مسیر %APPDATA%\NaimerFA نصب می‌کند تا دقت دیکودر به سطح نسخه مک برسد.
 
 param(
-    [ValidateSet("0.6b", "1.7b")]
-    [string]$Model = "0.6b"
+    [ValidateSet("0.6b", "1.7b", "4b")]
+    [string]$Model = "1.7b"
 )
 
 $ErrorActionPreference = "Stop"
@@ -36,7 +36,10 @@ if ($exeFound -and $exeFound.DirectoryName -ne $LlamaDir) {
 }
 
 Write-Host "2/3) دانلود مدل Qwen3-$Model (پشتیبانی قوی از زبان فارسی)..." -ForegroundColor Cyan
-if ($Model -eq "1.7b") {
+if ($Model -eq "4b") {
+    $modelName = "Qwen3-4B-Q4_K_M.gguf"
+    $modelUrl  = "https://huggingface.co/Qwen/Qwen3-4B-GGUF/resolve/main/Qwen3-4B-Q4_K_M.gguf"
+} elseif ($Model -eq "1.7b") {
     $modelName = "Qwen3-1.7B-Q8_0.gguf"
     $modelUrl  = "https://huggingface.co/Qwen/Qwen3-1.7B-GGUF/resolve/main/Qwen3-1.7B-Q8_0.gguf"
 } else {

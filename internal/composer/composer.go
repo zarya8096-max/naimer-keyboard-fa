@@ -36,6 +36,8 @@ type Composer struct {
 	lineAltIdx  int
 	lastCands   []string
 	lastDecided []string
+	pendingCorr bool
+	pendingIdx  int
 }
 
 // New creates a new Composer backed by dec.
@@ -137,6 +139,7 @@ func (c *Composer) OnEnter() Edit {
 	if len(c.words) == 0 {
 		return Edit{PassThrough: true}
 	}
+	c.flushPendingCorrectionLocked()
 	last := &c.words[len(c.words)-1]
 	last.Finished = true
 	edit := c.redecodeLocked(true, true)
@@ -239,6 +242,8 @@ func (c *Composer) CycleLastWord() Edit {
 	}
 	c.wordAltIdx = (c.wordAltIdx + 1) % len(c.wordAlts)
 	c.words[idx].ExactText = c.wordAlts[c.wordAltIdx]
+	c.pendingCorr = true
+	c.pendingIdx = idx
 	c.lineAlts = nil
 	c.lineAltIdx = 0
 
@@ -312,7 +317,34 @@ func (c *Composer) appendSeparatorLocked(sep string) Edit {
 	return c.redecodeLocked(true, isEOS)
 }
 
+func (c *Composer) flushPendingCorrectionLocked() {
+	if !c.pendingCorr {
+		return
+	}
+	idx := c.pendingIdx
+	c.pendingCorr = false
+	if idx < 0 || idx >= len(c.words) {
+		return
+	}
+	right := c.words[idx].ExactText
+	if right == "" {
+		return
+	}
+	p2, p1, nxt := "", "", ""
+	if idx >= 1 && idx-1 < len(c.lastDecided) {
+		p1 = c.lastDecided[idx-1]
+	}
+	if idx >= 2 && idx-2 < len(c.lastDecided) {
+		p2 = c.lastDecided[idx-2]
+	}
+	if idx+1 < len(c.lastDecided) {
+		nxt = c.lastDecided[idx+1]
+	}
+	go c.dec.LearnCorrection(p2, p1, right, nxt)
+}
+
 func (c *Composer) clearCyclesLocked() {
+	c.flushPendingCorrectionLocked()
 	c.wordAlts = nil
 	c.wordAltIdx = 0
 	c.lineAlts = nil

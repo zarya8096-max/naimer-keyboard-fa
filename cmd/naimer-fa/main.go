@@ -15,7 +15,7 @@ import (
 	"github.com/naimer-fa/naimer-fa/internal/keymap"
 )
 
-const version = "0.3.1"
+const version = "0.4.0"
 
 func main() {
 	cliMode := flag.Bool("cli", false, "Run interactive CLI decoder/encoder for testing")
@@ -33,7 +33,6 @@ func main() {
 	wFwd := flag.Float64("w-fwd", -1, "Override FwdWeight")
 	wBwd := flag.Float64("w-bwd", -1, "Override BwdWeight")
 	wSkip := flag.Float64("w-skip", -1, "Override SkipWeight")
-	wStyle := flag.Float64("w-style", -1, "Override StyleWeight")
 	wEOS := flag.Float64("w-eos", -1, "Override EOSWeight")
 	flag.Parse()
 
@@ -58,9 +57,6 @@ func main() {
 	if *wSkip >= 0 {
 		cfg.SkipWeight = *wSkip
 	}
-	if *wStyle >= 0 {
-		cfg.StyleWeight = *wStyle
-	}
 	if *wEOS >= 0 {
 		cfg.EOSWeight = *wEOS
 	}
@@ -72,7 +68,7 @@ func main() {
 		os.Exit(1)
 	}
 	loadMs := time.Since(t0).Milliseconds()
-	vN, bN, tN, bwN, skN := dec.Stats()
+	vN, bN, tN, f4N, bbN, btN, skN := dec.Stats()
 
 	if *encodeStr != "" {
 		fmt.Println(encodeSentence(dec.Layout(), *encodeStr))
@@ -90,15 +86,15 @@ func main() {
 		return
 	}
 	if *evalPath != "" {
-		runEval(dec, *evalPath, loadMs, vN, bN, tN, bwN, skN, *noiseRate, *verbose)
+		runEval(dec, *evalPath, loadMs, vN, bN, tN, f4N, bbN, btN, skN, *noiseRate, *verbose)
 		return
 	}
 	if *benchMode {
-		runBench(dec, loadMs, vN, bN, tN, bwN, skN)
+		runBench(dec, loadMs, vN, bN, tN, f4N, bbN, btN, skN)
 		return
 	}
 	if *cliMode {
-		runCLI(dec, loadMs, vN, bN, tN, bwN, skN)
+		runCLI(dec, loadMs, vN, bN, tN, f4N, bbN, btN, skN)
 		return
 	}
 
@@ -205,9 +201,9 @@ func pct(vals []int64, p float64) float64 {
 	return float64(cp[idx]) / 1000.0
 }
 
-func runCLI(dec *decoder.Decoder, loadMs int64, vN, bN, tN, bwN, skN int) {
-	fmt.Printf("Naimer FA %s (layout=%s, V=%d bi=%d tri=%d bwd=%d skip=%d, load=%dms)\n",
-		version, dec.Layout().Name, vN, bN, tN, bwN, skN, loadMs)
+func runCLI(dec *decoder.Decoder, loadMs int64, vN, bN, tN, f4N, bbN, btN, skN int) {
+	fmt.Printf("Naimer FA %s (layout=%s, V=%d bi=%d tri=%d 4g=%d bbi=%d btri=%d skip=%d, load=%dms)\n",
+		version, dec.Layout().Name, vN, bN, tN, f4N, bbN, btN, skN, loadMs)
 	fmt.Println("Type home-row keys separated by spaces (e.g. 'sghl'), or ':e <persian>' to encode, ':q' to quit.")
 	sc := bufio.NewScanner(os.Stdin)
 	for {
@@ -236,7 +232,7 @@ func runCLI(dec *decoder.Decoder, loadMs int64, vN, bN, tN, bwN, skN int) {
 	}
 }
 
-func runBench(dec *decoder.Decoder, loadMs int64, vN, bN, tN, bwN, skN int) {
+func runBench(dec *decoder.Decoder, loadMs int64, vN, bN, tN, f4N, bbN, btN, skN int) {
 	samples := []string{
 		"سلام خوبی چطوری",
 		"من خیلی خوبم ممنون",
@@ -264,8 +260,8 @@ func runBench(dec *decoder.Decoder, loadMs int64, vN, bN, tN, bwN, skN int) {
 	totalWords, exactWords, top5Words, noZwnjWords := 0, 0, 0, 0
 	latUs := make([]int64, 0, len(samples))
 
-	fmt.Printf("Benchmark v%s | layout=%s | V=%d bi=%d tri=%d bwd=%d skip=%d | load=%dms\n",
-		version, lay.Name, vN, bN, tN, bwN, skN, loadMs)
+	fmt.Printf("Benchmark v%s | layout=%s | V=%d bi=%d tri=%d 4g=%d bbi=%d btri=%d skip=%d | load=%dms\n",
+		version, lay.Name, vN, bN, tN, f4N, bbN, btN, skN, loadMs)
 	fmt.Println(strings.Repeat("-", 72))
 	for _, s := range samples {
 		keys := encodeSentence(lay, s)
@@ -319,7 +315,7 @@ func runBench(dec *decoder.Decoder, loadMs int64, vN, bN, tN, bwN, skN int) {
 	fmt.Printf("Latency p50/p95/p99:    %.2f / %.2f / %.2f ms\n", pct(latUs, 0.50), pct(latUs, 0.95), pct(latUs, 0.99))
 }
 
-func runEval(dec *decoder.Decoder, path string, loadMs int64, vN, bN, tN, bwN, skN int, noise float64, verbose bool) {
+func runEval(dec *decoder.Decoder, path string, loadMs int64, vN, bN, tN, f4N, bbN, btN, skN int, noise float64, verbose bool) {
 	f, err := os.Open(path)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "open eval file: %v\n", err)
@@ -469,8 +465,8 @@ func runEval(dec *decoder.Decoder, path string, loadMs int64, vN, bN, tN, bwN, s
 		}
 	}
 
-	fmt.Printf("Eval v%s | layout=%s noise=%.0f%% | V=%d bi=%d tri=%d bwd=%d skip=%d | load=%dms\n",
-		version, lay.Name, noise*100, vN, bN, tN, bwN, skN, loadMs)
+	fmt.Printf("Eval v%s | layout=%s noise=%.0f%% | V=%d bi=%d tri=%d 4g=%d bbi=%d btri=%d skip=%d | load=%dms\n",
+		version, lay.Name, noise*100, vN, bN, tN, f4N, bbN, btN, skN, loadMs)
 	fmt.Println(strings.Repeat("=", 96))
 	printStats := func(label string, s *stats) {
 		if s.sents == 0 {

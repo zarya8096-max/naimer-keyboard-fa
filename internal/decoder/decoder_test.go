@@ -210,8 +210,8 @@ func TestExactWordNotDestroyedByShorterSlip(t *testing.T) {
 
 func TestBidirectionalStats(t *testing.T) {
 	dec := newTestDecoder(t, "isiri10")
-	v, bi, tri, bwd, skip := dec.Stats()
-	if v < 80000 || bi < 500000 || tri < 500000 || bwd < 300000 || skip < 200000 {
-		t.Fatalf("unexpected NMLM v2 stats: V=%d bi=%d tri=%d bwd=%d skip=%d", v, bi, tri, bwd, skip)
+	v, bi, tri, f4, bbi, btri, skip := dec.Stats()
+	if v < 100000 || bi < 800000 || tri < 900000 || f4 < 300000 || bbi < 400000 || btri < 300000 || skip < 300000 {
+		t.Fatalf("unexpected NMLM v3 stats: V=%d bi=%d tri=%d 4g=%d bbi=%d btri=%d skip=%d", v, bi, tri, f4, bbi, btri, skip)
 	}
 }

@@ -89,10 +89,10 @@ const (
 
 	penSplit    = -4.8
 	penSplitOOV = -2.2
-	penMorph    = -2.4
+	penMorph    = -3.8
 	penPrefix   = -0.45
 	zwnjBonus   = 0.85
-	oovPenalty  = -13.5
+	oovPenalty  = -19.5
 	maxTrieTop  = 10
 )
 
@@ -142,11 +142,11 @@ func New(cfg config.Config) (*Decoder, error) {
 	return d, nil
 }
 
-// Stats returns (vocab, forwardBigrams, forwardTrigrams, backwardBigrams, skipBigrams).
-func (d *Decoder) Stats() (int, int, int, int, int) {
+// Stats returns (vocab, fwdBi, fwdTri, fwd4g, bwdBi, bwdTri, skipBi).
+func (d *Decoder) Stats() (int, int, int, int, int, int, int) {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
-	return len(d.lm.Vocab), len(d.lm.BiW2), len(d.lm.TriW3), len(d.lm.BwdW), len(d.lm.SkipW)
+	return len(d.lm.Vocab), len(d.lm.BiW2), len(d.lm.TriW3), len(d.lm.FG4W4), len(d.lm.BBiW), len(d.lm.BTriW), len(d.lm.SkipW)
 }
 
 func (d *Decoder) addWordLocked(w string, id uint32, uniLP float32) int {
@@ -419,8 +419,9 @@ func (d *Decoder) candidatesLocked(wi WordInput, limit int) []Candidate {
 		}
 	}
 
-	// 3. Morphological affix recovery when exact matches are missing or very weak.
-	if len(wi.Pinned) == 0 && len(sig) >= 4 && (!hasExact || bestExactLP < -12.0) {
+	// 3. Morphological affix recovery ONLY when no exact dictionary word exists
+	// (prevents inventing nonsense like "می‌آکمز" or "نمیخوا‌ها" over real attested words).
+	if len(wi.Pinned) == 0 && len(sig) >= 4 && !hasExact {
 		d.addMorphCandidatesLocked(sig, add)
 	}
 
@@ -724,7 +725,6 @@ func (d *Decoder) DecodeLineFinal(words []WordInput, limit int, isEnd bool) []Li
 	wFwd := d.cfg.FwdWeight
 	wBwd := d.cfg.BwdWeight
 	wSkip := d.cfg.SkipWeight
-	wStyle := d.cfg.StyleWeight
 	wEOS := d.cfg.EOSWeight
 
 	type histKey struct {
@@ -848,39 +848,70 @@ func (d *Decoder) DecodeLineFinal(words []WordInput, limit int, isEnd bool) []Li
 		}
 	}
 
-	// Phase 2: Bidirectional + Skip-Bigram + Colloquial/Formal Style Rescoring.
+	// Phase 2: Exact Bidirectional 4-gram Rescoring:
+	//   - Forward MKN 4-gram P(w_t | w_{t-3}, w_{t-2}, w_{t-1}) (falls back to 3-gram -> 2-gram -> 1-gram)
+	//   - Backward MKN Trigram P(w_t | w_{t+2}, w_{t+1}) (falls back to 2-gram -> 1-gram)
+	//   - Skip-Bigram P(w_t | w_{t-2}, *)
 	out := make([]LineCandidate, len(beam))
 	for i, st := range beam {
+		fwd4LM := st.fwdLM
+		if len(st.ids) >= 2 {
+			fwd4LM = 0.0
+			p3, p2, p1 := data.BOSID, data.BOSID, data.BOSID
+			for j := 0; j < len(st.ids); j++ {
+				curID := st.ids[j]
+				if curID == data.UnknownID {
+					fwd4LM += oovPenalty
+				} else {
+					fwd4LM += d.lm.Score4Gram(p3, p2, p1, curID)
+				}
+				if j < len(st.seq) {
+					s2, s1 := "", ""
+					if j >= 2 {
+						s2 = st.seq[j-2]
+					}
+					if j >= 1 {
+						s1 = st.seq[j-1]
+					}
+					fwd4LM += d.learnedBonusLocked(s2, s1, st.seq[j])
+				}
+				p3, p2, p1 = p2, p1, curID
+			}
+			if isEnd && p1 != data.UnknownID {
+				fwd4LM += wEOS * d.lm.Score4Gram(p3, p2, p1, data.EOSID)
+			}
+		}
+
 		bwdLM := 0.0
 		if wBwd > 0 && len(st.ids) > 0 {
-			for j := 0; j < len(st.ids); j++ {
+			n := len(st.ids)
+			for j := 0; j < n; j++ {
 				curID := st.ids[j]
 				if curID == data.UnknownID {
 					bwdLM += oovPenalty
 					continue
 				}
-				nxtID := data.UnknownID
-				if j+1 < len(st.ids) {
-					nxtID = st.ids[j+1]
+				n1, n2 := data.UnknownID, data.UnknownID
+				if j+1 < n {
+					n1 = st.ids[j+1]
 				} else if isEnd {
-					nxtID = data.EOSID
+					n1 = data.EOSID
 				}
-				bwdLM += d.lm.ScoreBackwardBigram(nxtID, curID)
+				if j+2 < n {
+					n2 = st.ids[j+2]
+				} else if j+1 < n && isEnd {
+					n2 = data.EOSID
+				}
+				bwdLM += d.lm.ScoreBackwardTrigram(n2, n1, curID)
 			}
 		}
 
-		styleSc := 0.0
-		if wStyle > 0 && len(st.ids) >= 2 {
-			styleSc = d.styleConsistencyLocked(st.ids)
-		}
-
-		combinedLM := wFwd*st.fwdLM + wBwd*bwdLM + wSkip*st.skipLM
-		// Keep a mild fallback normalization if weights sum != 1
+		combinedLM := wFwd*fwd4LM + wBwd*bwdLM + wSkip*st.skipLM
 		wSum := wFwd + wBwd + wSkip
 		if wSum > 0 {
 			combinedLM /= wSum
 		}
-		total := lam*combinedLM + wStyle*styleSc + st.chScore
+		total := lam*combinedLM + st.chScore
 		out[i] = LineCandidate{
 			Words:   st.seq,
 			LMScore: combinedLM,
@@ -898,36 +929,39 @@ func (d *Decoder) DecodeLineFinal(words []WordInput, limit int, isEnd bool) []Li
 	return out
 }
 
-// styleConsistencyLocked penalizes mixing strongly colloquial and strongly formal forms in one line.
-func (d *Decoder) styleConsistencyLocked(ids []uint32) float64 {
-	var sum, sumSq float64
-	var k int
-	for _, id := range ids {
-		if id == data.UnknownID {
-			continue
-		}
-		s := d.lm.StyleOf(id)
-		if s > -0.45 && s < 0.45 {
-			continue
-		}
-		if s > 2.5 {
-			s = 2.5
-		} else if s < -2.5 {
-			s = -2.5
-		}
-		sum += s
-		sumSq += s * s
-		k++
+// LearnCorrection immediately boosts a user-corrected word in its exact context (Both-Shift pick)
+// so Naimer FA never repeats the same mistake twice.
+func (d *Decoder) LearnCorrection(prev2, prev1, right, next string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !d.cfg.EnableLearn {
+		return
 	}
-	if k < 2 {
-		return 0
+	w := keymap.NormalizeWord(strings.TrimSpace(right))
+	if len([]rune(w)) < 2 {
+		return
 	}
-	mean := sum / float64(k)
-	variance := sumSq/float64(k) - mean*mean
-	if variance <= 0 {
-		return 0
+	d.learned.Words[w] += 3
+	if prev1 != "" {
+		if d.learned.Bigrams[prev1] == nil {
+			d.learned.Bigrams[prev1] = make(map[string]int)
+		}
+		d.learned.Bigrams[prev1][w] += 4
 	}
-	return -variance
+	if prev2 != "" && prev1 != "" {
+		tk := prev2 + "\t" + prev1
+		if d.learned.Trigrams[tk] == nil {
+			d.learned.Trigrams[tk] = make(map[string]int)
+		}
+		d.learned.Trigrams[tk][w] += 5
+	}
+	if next != "" {
+		if d.learned.Bigrams[w] == nil {
+			d.learned.Bigrams[w] = make(map[string]int)
+		}
+		d.learned.Bigrams[w][next] += 3
+	}
+	_ = d.learned.save()
 }
 
 // DecodeKeysSpaceSeparated is a convenience helper for CLI & benchmarks.
