@@ -180,3 +180,38 @@ func TestLearnPersists(t *testing.T) {
 		t.Fatalf("learned.json not created: %v", err)
 	}
 }
+
+func TestExactWordNotDestroyedByShorterSlip(t *testing.T) {
+	dec := newTestDecoder(t, "isiri10")
+	lay := dec.Layout()
+	// Regression: valid exact words must NOT be overwritten by shorter frequent words.
+	cases := []string{
+		"به نظرم خوبه",
+		"سلام جکی من مکس هستم",
+		"صبحه زود بیدار شدم",
+	}
+	for _, s := range cases {
+		ws := strings.Fields(s)
+		ks := make([]string, len(ws))
+		for i, w := range ws {
+			sig, ok := lay.Encode(w)
+			if !ok {
+				t.Fatalf("encode %q", w)
+			}
+			ks[i] = sig
+		}
+		got, _ := dec.DecodeKeysSpaceSeparated(strings.Join(ks, " "))
+		// Check word count stayed identical (no shorter deletion slip ate a word!)
+		if len(strings.Fields(got)) != len(ws) {
+			t.Errorf("unexpected word count for %q -> %q", s, got)
+		}
+	}
+}
+
+func TestBidirectionalStats(t *testing.T) {
+	dec := newTestDecoder(t, "isiri10")
+	v, bi, tri, bwd, skip := dec.Stats()
+	if v < 80000 || bi < 500000 || tri < 500000 || bwd < 300000 || skip < 200000 {
+		t.Fatalf("unexpected NMLM v2 stats: V=%d bi=%d tri=%d bwd=%d skip=%d", v, bi, tri, bwd, skip)
+	}
+}

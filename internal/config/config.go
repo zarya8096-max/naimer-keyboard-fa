@@ -19,27 +19,30 @@ type Config struct {
 	BeamWidth     int     `json:"beam_width"`     // sentence beam search width
 	MaxCandidates int     `json:"max_candidates"` // max candidates per word
 	LMWeight      float64 `json:"lm_weight"`      // exponent lambda on P(text)
+	FwdWeight     float64 `json:"fwd_weight"`     // weight of forward MKN trigram
+	BwdWeight     float64 `json:"bwd_weight"`     // weight of backward bigram P(w_t|w_{t+1})
+	SkipWeight    float64 `json:"skip_weight"`    // weight of skip-bigram P(w_t|w_{t-2})
+	StyleWeight   float64 `json:"style_weight"`   // weight of colloquial/formal consistency
+	EOSWeight     float64 `json:"eos_weight"`     // weight of end-of-sentence prob
 	LLM           LLMConf `json:"llm"`
 }
 
 // LLMConf configures an optional local neural language model scorer.
-// Recommended: provider="llamacpp" with Qwen3-0.6B-Q8_0.gguf or Qwen3-1.7B-Q8_0.gguf
-// for exact token log-probability scoring identical in spirit to macOS naimer-keyboard.
 type LLMConf struct {
 	Enabled    bool    `json:"enabled"`
 	Provider   string  `json:"provider"`     // "llamacpp" (exact logprob), "ollama", or "openai"
-	BaseURL    string  `json:"base_url"`     // e.g. "http://127.0.0.1:8080" (llama-server) or "http://127.0.0.1:11434" (ollama)
-	Model      string  `json:"model"`        // model name for ollama/openai (unused by single-model llama-server)
+	BaseURL    string  `json:"base_url"`     // e.g. "http://127.0.0.1:8080"
+	Model      string  `json:"model"`        // model name for ollama/openai
 	TimeoutMs  int     `json:"timeout_ms"`   // request timeout in ms
-	Shortlist  int     `json:"shortlist"`    // top N beam hypotheses scored by neural LM (default 8)
-	Weight     float64 `json:"weight"`       // weight of neural LM logP vs statistical trigram (0..1, default 0.88)
-	AutoStart  bool    `json:"auto_start"`   // auto-start bundled llama-server if binary & model exist
+	Shortlist  int     `json:"shortlist"`    // top N beam hypotheses scored by neural LM
+	Weight     float64 `json:"weight"`       // weight of neural LM logP vs statistical NMLM
+	AutoStart  bool    `json:"auto_start"`   // auto-start bundled llama-server if present
 	ServerPath string  `json:"server_path"`  // optional explicit path to llama-server.exe
 	ModelPath  string  `json:"model_path"`   // optional explicit path to .gguf model file
 	Threads    int     `json:"threads"`      // CPU threads for auto-started llama-server (0 = auto)
 }
 
-// Default returns sensible high-accuracy defaults.
+// Default returns high-accuracy NMLM v2 defaults.
 func Default() Config {
 	return Config{
 		Layout:        "isiri10",
@@ -50,16 +53,21 @@ func Default() Config {
 		AutoZWNJ:      true,
 		StartEnabled:  false,
 		DoubleTapMs:   360,
-		BeamWidth:     36,
-		MaxCandidates: 24,
-		LMWeight:      0.93,
+		BeamWidth:     48,
+		MaxCandidates: 28,
+		LMWeight:      0.94,
+		FwdWeight:     0.68,
+		BwdWeight:     0.24,
+		SkipWeight:    0.08,
+		StyleWeight:   0.00,
+		EOSWeight:     0.75,
 		LLM: LLMConf{
 			Enabled:   false,
 			Provider:  "llamacpp",
 			BaseURL:   "http://127.0.0.1:8080",
 			Model:     "Qwen3-0.6B-Q8_0.gguf",
 			TimeoutMs: 600,
-			Shortlist: 8,
+			Shortlist: 10,
 			Weight:    0.88,
 			AutoStart: true,
 			Threads:   0,
@@ -103,20 +111,35 @@ func Load() Config {
 	if cfg.DoubleTapMs < 120 || cfg.DoubleTapMs > 1000 {
 		cfg.DoubleTapMs = 360
 	}
-	if cfg.BeamWidth < 4 || cfg.BeamWidth > 96 {
-		cfg.BeamWidth = 28
+	if cfg.BeamWidth < 4 || cfg.BeamWidth > 128 {
+		cfg.BeamWidth = 48
 	}
-	if cfg.MaxCandidates < 4 || cfg.MaxCandidates > 48 {
-		cfg.MaxCandidates = 18
+	if cfg.MaxCandidates < 4 || cfg.MaxCandidates > 64 {
+		cfg.MaxCandidates = 28
 	}
 	if cfg.LMWeight < 0.2 || cfg.LMWeight > 2.0 {
-		cfg.LMWeight = 0.93
+		cfg.LMWeight = 0.94
+	}
+	if cfg.FwdWeight <= 0 {
+		cfg.FwdWeight = 0.68
+	}
+	if cfg.BwdWeight < 0 {
+		cfg.BwdWeight = 0.24
+	}
+	if cfg.SkipWeight < 0 {
+		cfg.SkipWeight = 0.08
+	}
+	if cfg.StyleWeight < 0 {
+		cfg.StyleWeight = 0.00
+	}
+	if cfg.EOSWeight < 0 {
+		cfg.EOSWeight = 0.75
 	}
 	if cfg.LLM.TimeoutMs < 100 || cfg.LLM.TimeoutMs > 10000 {
 		cfg.LLM.TimeoutMs = 600
 	}
 	if cfg.LLM.Shortlist < 2 || cfg.LLM.Shortlist > 24 {
-		cfg.LLM.Shortlist = 8
+		cfg.LLM.Shortlist = 10
 	}
 	if cfg.LLM.Weight <= 0 || cfg.LLM.Weight > 1.0 {
 		cfg.LLM.Weight = 0.88
