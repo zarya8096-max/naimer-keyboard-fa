@@ -4,6 +4,7 @@ package winui
 
 import (
 	"fmt"
+	"os"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -30,6 +31,8 @@ const (
 	cmdOpenCfg  = 1010
 	cmdClearMem = 1011
 	cmdExit     = 1012
+	cmdSplit    = 1013
+	cmdModels   = 1014
 )
 
 type keyEventKind int
@@ -55,6 +58,8 @@ type keyEvent struct {
 type App struct {
 	dec      *decoder.Decoder
 	comp     *composer.Composer
+	rr       *llm.Reranker
+	srv      *llm.ServerManager
 	cfg      config.Config
 	cfgMu    sync.RWMutex
 	enabled  atomic.Bool
@@ -89,14 +94,22 @@ func Run(cfg config.Config, dec *decoder.Decoder) error {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
+	rr := llm.NewReranker()
+	srv := llm.NewServerManager()
 	a := &App{
 		dec:    dec,
-		comp:   composer.New(dec, llm.NewReranker()),
+		rr:     rr,
+		srv:    srv,
+		comp:   composer.New(dec, rr),
 		cfg:    cfg,
 		events: make(chan keyEvent, 128),
 	}
 	a.enabled.Store(cfg.StartEnabled)
 	activeApp = a
+	defer srv.Stop()
+	if cfg.LLM.Enabled && cfg.LLM.AutoStart {
+		go srv.StartIfNeeded(cfg.LLM, rr)
+	}
 
 	hInst, _, _ := procGetModuleHandleW.Call(0)
 	clsName := utf16Ptr("NaimerFATrayHost")
@@ -338,10 +351,20 @@ func (a *App) showTrayMenu() {
 	sep()
 	add(cmdOverlay, "نوار پیشنهاد شناور", cfg.ShowOverlay)
 	add(cmdSlips, "تصحیح لغزش تایپ", cfg.EnableSlips)
+	add(cmdSplit, "جداکردن خودکار فاصله جاافتاده", cfg.EnableSplit)
 	add(cmdZWNJ, "نیم‌فاصله خودکار (می‌شود)", cfg.AutoZWNJ)
-	add(cmdLearn, "یادگیری محلی کلمات", cfg.EnableLearn)
-	add(cmdLLM, "هوش مصنوعی محلی (Ollama / LLM)", cfg.LLM.Enabled)
+	add(cmdLearn, "یادگیری محلی کلمات و جملات", cfg.EnableLearn)
+	llmLabel := "هوش مصنوعی محلی (llama.cpp / Ollama)"
+	if cfg.LLM.Enabled {
+		if a.rr.HealthCheck(cfg.LLM) {
+			llmLabel = "هوش مصنوعی محلی — متصل ✓"
+		} else {
+			llmLabel = "هوش مصنوعی محلی — سرور یافت نشد"
+		}
+	}
+	add(cmdLLM, llmLabel, cfg.LLM.Enabled)
 	sep()
+	add(cmdModels, "باز کردن پوشه مدل‌ها (GGUF)...", false)
 	add(cmdOpenCfg, "باز کردن فایل تنظیمات...", false)
 	add(cmdClearMem, "پاک کردن حافظه یادگیری", false)
 	sep()
@@ -372,15 +395,33 @@ func (a *App) handleCommand(id int) {
 		procPostMessageW.Call(a.hwnd, wmUpdateUI, 0, 0)
 	case cmdSlips:
 		a.setCfg(func(c *config.Config) { c.EnableSlips = !c.EnableSlips })
+	case cmdSplit:
+		a.setCfg(func(c *config.Config) { c.EnableSplit = !c.EnableSplit })
 	case cmdZWNJ:
 		a.setCfg(func(c *config.Config) { c.AutoZWNJ = !c.AutoZWNJ })
 	case cmdLearn:
 		a.setCfg(func(c *config.Config) { c.EnableLearn = !c.EnableLearn })
 	case cmdLLM:
 		a.setCfg(func(c *config.Config) { c.LLM.Enabled = !c.LLM.Enabled })
-		if a.getCfg().LLM.Enabled {
-			a.flashStatus("ن | LLM محلی روشن شد (Ollama)", 1600*time.Millisecond)
+		c := a.getCfg()
+		if c.LLM.Enabled {
+			go func() {
+				if c.LLM.AutoStart {
+					a.srv.StartIfNeeded(c.LLM, a.rr)
+				}
+				time.Sleep(300 * time.Millisecond)
+				if a.rr.HealthCheck(c.LLM) {
+					a.flashStatus("ن | هوش مصنوعی محلی متصل شد ✓", 1800*time.Millisecond)
+				} else {
+					a.flashStatus("ن | LLM روشن شد — setup-neural-windows.ps1 را اجرا کنید", 2800*time.Millisecond)
+				}
+			}()
+		} else {
+			a.srv.Stop()
 		}
+	case cmdModels:
+		_ = os.MkdirAll(config.ModelsDir(), 0o700)
+		procShellExecuteW.Call(0, uintptr(unsafe.Pointer(utf16Ptr("open"))), uintptr(unsafe.Pointer(utf16Ptr(config.ModelsDir()))), 0, 0, 1)
 	case cmdOpenCfg:
 		_ = config.Save(a.getCfg())
 		procShellExecuteW.Call(0, uintptr(unsafe.Pointer(utf16Ptr("open"))), uintptr(unsafe.Pointer(utf16Ptr(config.SettingsPath()))), 0, 0, 1)

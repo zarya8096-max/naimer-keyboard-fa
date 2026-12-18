@@ -2,6 +2,7 @@ package decoder_test
 
 import (
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/naimer-fa/naimer-fa/internal/composer"
@@ -57,9 +58,57 @@ func TestZWNJAuto(t *testing.T) {
 	}
 }
 
+func TestTrigramDisambiguation(t *testing.T) {
+	dec := newTestDecoder(t, "isiri10")
+	lay := dec.Layout()
+	// Check heavy collision cases resolved by trigram context.
+	cases := []string{
+		"به نظرم خوبه",
+		"من این کار رو دوست دارم",
+		"صبح بخیر چه خبر",
+		"هوا خیلی خوبه",
+		"دستت درد نکنه",
+	}
+	for _, want := range cases {
+		ws := strings.Fields(want)
+		ks := make([]string, len(ws))
+		for i, w := range ws {
+			sig, ok := lay.Encode(w)
+			if !ok {
+				t.Fatalf("encode %q failed", w)
+			}
+			ks[i] = sig
+		}
+		got, _ := dec.DecodeKeysSpaceSeparated(strings.Join(ks, " "))
+		if got != want {
+			t.Errorf("trigram decode failed: want %q, got %q (keys=%s)", want, got, strings.Join(ks, " "))
+		}
+	}
+}
+
+func TestMissingSpaceSplit(t *testing.T) {
+	dec := newTestDecoder(t, "isiri10")
+	lay := dec.Layout()
+	// "سلامخوبی" typed without space should split to "سلام خوبی"
+	sig, ok := lay.Encode("سلامخوبی")
+	if !ok {
+		t.Fatal("encode failed")
+	}
+	cands := dec.CandidatesForWord(decoder.WordInput{Sig: sig, Finished: true}, 6)
+	found := false
+	for _, c := range cands {
+		if c.Word == "سلام خوبی" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected split 'سلام خوبی' in candidates for %q, got %+v", sig, cands)
+	}
+}
+
 func TestSlipCorrection(t *testing.T) {
 	dec := newTestDecoder(t, "isiri10")
-	// "sghhl" has a doubled 'h' (instead of "sghl" -> سلام)
 	cands := dec.CandidatesForWord(decoder.WordInput{Sig: "sghhl", Finished: true}, 5)
 	found := false
 	for _, c := range cands {
@@ -94,13 +143,11 @@ func TestComposerIncrementalAndCycle(t *testing.T) {
 		t.Fatalf("expected 'سلام ', got %q", string(screen))
 	}
 
-	// Cycle alternative word
 	apply(comp.CycleLastWord())
 	if string(screen) == "سلام " && len(dec.WordAlternatives([]decoder.WordInput{{Sig: "sghl", Finished: true}}, 0, 5)) > 1 {
 		t.Fatalf("expected cycle to change word from سلام")
 	}
 
-	// Backspace everything
 	for len(screen) > 0 {
 		apply(comp.OnBackspace())
 	}
@@ -128,7 +175,7 @@ func TestLearnPersists(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	dec.LearnLine("سلام زومبا")
+	dec.LearnLine("سلام زومبا امروز")
 	if _, err := os.Stat(tmp + "/learned.json"); err != nil {
 		t.Fatalf("learned.json not created: %v", err)
 	}

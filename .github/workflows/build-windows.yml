@@ -46,6 +46,7 @@ jobs:
           path: |
             naimer-fa.exe
             naimer-fa-cli.exe
+            scripts/setup-neural-windows.ps1
 
       - name: Create Release on tag
         if: startsWith(github.ref, 'refs/tags/v')
@@ -54,3 +55,4 @@ jobs:
           files: |
             naimer-fa.exe
             naimer-fa-cli.exe
+            scripts/setup-neural-windows.ps1

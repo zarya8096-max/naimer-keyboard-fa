@@ -11,18 +11,20 @@ import (
 	"github.com/naimer-fa/naimer-fa/internal/config"
 )
 
-// LearnedData stores the user's personal word and bigram counts locally.
+// LearnedData stores the user's personal word, bigram, and trigram counts locally.
 type LearnedData struct {
-	Version int                       `json:"version"`
-	Words   map[string]int64          `json:"words"`
-	Bigrams map[string]map[string]int `json:"bigrams"`
+	Version  int                       `json:"version"`
+	Words    map[string]int64          `json:"words"`
+	Bigrams  map[string]map[string]int `json:"bigrams"`
+	Trigrams map[string]map[string]int `json:"trigrams"` // key: "w1\tw2" -> w3 -> count
 }
 
 func newLearnedData() *LearnedData {
 	return &LearnedData{
-		Version: 1,
-		Words:   make(map[string]int64),
-		Bigrams: make(map[string]map[string]int),
+		Version:  2,
+		Words:    make(map[string]int64),
+		Bigrams:  make(map[string]map[string]int),
+		Trigrams: make(map[string]map[string]int),
 	}
 }
 
@@ -48,6 +50,9 @@ func loadLearned() *LearnedData {
 	}
 	if ld.Bigrams == nil {
 		ld.Bigrams = make(map[string]map[string]int)
+	}
+	if ld.Trigrams == nil {
+		ld.Trigrams = make(map[string]map[string]int)
 	}
 	return ld
 }

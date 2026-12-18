@@ -8,6 +8,7 @@ import (
 )
 
 func runDefault(_ config.Config, dec *decoder.Decoder, loadMs int64) error {
-	runCLI(dec, loadMs)
+	vN, bN, tN := dec.Stats()
+	runCLI(dec, loadMs, vN, bN, tN)
 	return nil
 }

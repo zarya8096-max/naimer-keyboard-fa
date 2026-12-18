@@ -12,98 +12,141 @@ import (
 	"github.com/naimer-fa/naimer-fa/internal/keymap"
 )
 
-// Candidate is a single decoded Persian word with its score.
+// Candidate is a single decoded Persian word (or split pair) with its score.
 type Candidate struct {
-	Word  string
-	Score float64
-	Slip  bool
+	Word      string
+	WordID    uint32  // ID in LangModel, or data.UnknownID for learned/morph/split words
+	LMScore   float64 // unigram/prior score component
+	ChScore   float64 // channel/slip/bonus score component (log P(keys|word))
+	Score     float64 // combined local score for ranking
+	Slip      bool
+	Split     bool
+	SplitPair [2]string
+	SplitIDs  [2]uint32
 }
 
 // WordInput describes one typed word in the current composing line.
 type WordInput struct {
 	Sig       string       // sequence of home-row keys (e.g. "sghl" for سلام)
 	Pinned    map[int]rune // character indices (excluding ZWNJ) locked to exact runes
-	ExactText string       // if non-empty, word is already locked (e.g. user picked alt or non-Persian)
+	ExactText string       // if non-empty, word is already locked (e.g. user picked alt or exact)
 	Finished  bool         // true once followed by space/Enter/punctuation
 	Suffix    string       // trailing punctuation/separator (e.g. " ", "،", ".")
 }
 
 // LineCandidate is a decoded sequence of words for the whole line.
 type LineCandidate struct {
-	Words []string
-	Score float64
+	Words   []string
+	LMScore float64 // sum of trigram log P(text)
+	ChScore float64 // sum of channel log P(keys|text) + orthography bonuses
+	Score   float64 // LMWeight*LMScore + ChScore
 }
 
 type dictWord struct {
 	word    string
 	runes   []rune // runes excluding ZWNJ for fast pinned-char checks
-	count   int64
+	id      uint32 // LangModel vocab ID (or data.UnknownID)
+	uniLP   float32
 	hasZWNJ bool
 }
 
 type trieNode struct {
 	children map[byte]*trieNode
-	top      []int // indices into Decoder.words, sorted by descending count (max 6)
+	top      []int // indices into Decoder.words, sorted by descending uniLP (max 8)
 }
 
-// Decoder converts Persian home-row key sequences into Persian text.
+// Decoder converts Persian home-row key sequences into Persian text using an embedded
+// 85k-vocab Kneser-Ney trigram language model, optional local neural LM, and personal learning.
 type Decoder struct {
 	mu      sync.RWMutex
 	cfg     config.Config
 	layout  *keymap.Layout
+	lm      *data.LangModel
 	words   []dictWord
 	wordIdx map[string]int
-	total   float64
 	exact   map[string][]int // key signature -> sorted indices into words
 	root    *trieNode
-	bigrams map[string]map[string]float64 // prev -> next -> log bonus
 	learned *LearnedData
 }
 
 const (
-	penAdjacent  = -4.6
-	penTranspose = -4.6
-	penDouble    = -4.3
-	penExtra     = -5.6
-	penMissing   = -6.0
-	penPrefix    = -0.55
-	zwnjBonus    = 0.35
-	maxTrieTop   = 6
+	penAdjacent  = -7.2
+	penTranspose = -7.0
+	penDouble    = -6.2
+	penExtra     = -8.8
+	penMissing   = -9.2
+	penSplit     = -5.4
+	penMorph     = -2.4
+	penPrefix    = -0.45
+	zwnjBonus    = 0.85
+	oovPenalty   = -13.5
+	maxTrieTop   = 10
 )
 
-// New creates and indexes a new Persian decoder using the embedded wordlist.
+var morphPrefixes = []string{"می\u200c", "نمی\u200c", "بی\u200c"}
+var morphSuffixes = []string{
+	"هایی", "هایم", "هایت", "هایش", "های", "ها",
+	"ترین", "تر",
+	"مان", "تان", "شان",
+	"ام", "ات", "اش", "یم", "ید", "ند",
+}
+
+// New creates and indexes a new Persian decoder using the embedded trigram language model.
 func New(cfg config.Config) (*Decoder, error) {
-	entries, total, err := data.LoadWords()
+	lm, err := data.LoadLM()
 	if err != nil {
 		return nil, err
 	}
 	d := &Decoder{
 		cfg:     cfg,
 		layout:  keymap.Get(cfg.Layout),
-		words:   make([]dictWord, 0, len(entries)),
-		wordIdx: make(map[string]int, len(entries)),
-		total:   float64(total) + 1.0,
-		bigrams: starterBigrams(),
+		lm:      lm,
+		words:   make([]dictWord, 0, len(lm.Vocab)+256),
+		wordIdx: make(map[string]int, len(lm.Vocab)+256),
 		learned: loadLearned(),
 	}
-	for _, e := range entries {
-		d.addWordLocked(e.Word, e.Count)
+
+	// Skip 0 (<s>) and 1 (</s>).
+	for i := 2; i < len(lm.Vocab); i++ {
+		d.addWordLocked(lm.Vocab[i], uint32(i), lm.UniLP[i])
 	}
+	// Overlay user's personal words.
 	for w, c := range d.learned.Words {
-		d.addWordLocked(w, c*2500) // personal words carry strong weight
+		if c <= 0 {
+			continue
+		}
+		lp := float32(math.Min(-5.2, -10.8+math.Log1p(float64(c))*1.15))
+		if idx, ok := d.wordIdx[w]; ok {
+			if lp > d.words[idx].uniLP {
+				d.words[idx].uniLP = lp
+			} else {
+				d.words[idx].uniLP += float32(math.Min(1.6, math.Log1p(float64(c))*0.45))
+			}
+		} else {
+			d.addWordLocked(w, data.UnknownID, lp)
+		}
 	}
+
 	d.rebuildIndexLocked()
 	return d, nil
 }
 
-func (d *Decoder) addWordLocked(w string, count int64) int {
+// Stats returns (vocabSize, bigramCount, trigramCount) of the embedded language model.
+func (d *Decoder) Stats() (int, int, int) {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	return len(d.lm.Vocab), len(d.lm.BiW2), len(d.lm.TriW3)
+}
+
+func (d *Decoder) addWordLocked(w string, id uint32, uniLP float32) int {
 	nw := keymap.NormalizeWord(w)
-	if nw == "" || count <= 0 {
+	if nw == "" {
 		return -1
 	}
 	if idx, ok := d.wordIdx[nw]; ok {
-		d.words[idx].count += count
-		d.total += float64(count)
+		if uniLP > d.words[idx].uniLP {
+			d.words[idx].uniLP = uniLP
+		}
 		return idx
 	}
 	rs := make([]rune, 0, len(nw)/2)
@@ -122,11 +165,11 @@ func (d *Decoder) addWordLocked(w string, count int64) int {
 	d.words = append(d.words, dictWord{
 		word:    nw,
 		runes:   rs,
-		count:   count,
+		id:      id,
+		uniLP:   uniLP,
 		hasZWNJ: hasZWNJ,
 	})
 	d.wordIdx[nw] = idx
-	d.total += float64(count)
 	return idx
 }
 
@@ -134,13 +177,12 @@ func (d *Decoder) rebuildIndexLocked() {
 	d.exact = make(map[string][]int, len(d.words)/2)
 	d.root = &trieNode{}
 
-	// Sort all word indices by descending count once so inserts stay ordered.
 	order := make([]int, len(d.words))
 	for i := range d.words {
 		order[i] = i
 	}
 	sort.Slice(order, func(i, j int) bool {
-		return d.words[order[i]].count > d.words[order[j]].count
+		return d.words[order[i]].uniLP > d.words[order[j]].uniLP
 	})
 
 	for _, idx := range order {
@@ -195,32 +237,56 @@ func (d *Decoder) UpdateConfig(cfg config.Config) {
 	}
 }
 
-func (d *Decoder) unigramScoreLocked(idx int) float64 {
-	dw := d.words[idx]
-	s := math.Log(float64(dw.count)+0.5) - math.Log(d.total)
-	if d.cfg.AutoZWNJ && dw.hasZWNJ {
-		s += zwnjBonus
+func (d *Decoder) wordIDLocked(w string) uint32 {
+	if id, ok := d.lm.WordID[w]; ok {
+		return id
 	}
-	if lc := d.learned.Words[dw.word]; lc > 0 {
-		s += math.Log1p(float64(lc)) * 0.65
-	}
-	return s
+	return data.UnknownID
 }
 
-func (d *Decoder) bigramBonusLocked(prev, cur string) float64 {
-	if prev == "" || cur == "" {
-		return 0
+func (d *Decoder) learnedBonusLocked(w1, w2, w3 string) float64 {
+	var b float64
+	if lc := d.learned.Words[w3]; lc > 0 {
+		b += math.Min(1.5, math.Log1p(float64(lc))*0.42)
 	}
-	var bonus float64
-	if m := d.bigrams[prev]; m != nil {
-		bonus += m[cur]
-	}
-	if m := d.learned.Bigrams[prev]; m != nil {
-		if c := m[cur]; c > 0 {
-			bonus += math.Min(3.2, math.Log1p(float64(c))*1.1)
+	if w2 != "" {
+		if m := d.learned.Bigrams[w2]; m != nil {
+			if c := m[w3]; c > 0 {
+				b += math.Min(2.4, math.Log1p(float64(c))*0.85)
+			}
 		}
 	}
-	return bonus
+	if w1 != "" && w2 != "" {
+		key := w1 + "\t" + w2
+		if m := d.learned.Trigrams[key]; m != nil {
+			if c := m[w3]; c > 0 {
+				b += math.Min(3.2, math.Log1p(float64(c))*1.1)
+			}
+		}
+	}
+	return b
+}
+
+func (d *Decoder) lmStepLocked(prev2ID, prev1ID uint32, prev2Str, prev1Str string, cand Candidate) float64 {
+	if cand.WordID == data.UnknownID {
+		return cand.LMScore + d.learnedBonusLocked(prev2Str, prev1Str, cand.Word)
+	}
+	lp := d.lm.ScoreTrigram(prev2ID, prev1ID, cand.WordID)
+	return lp + d.learnedBonusLocked(prev2Str, prev1Str, cand.Word)
+}
+
+func logSumExp(a, b float64) float64 {
+	if a < b {
+		a, b = b, a
+	}
+	return a + math.Log1p(math.Exp(b-a))
+}
+
+func (d *Decoder) zwnjBonusLocked(dw dictWord) float64 {
+	if d.cfg.AutoZWNJ && dw.hasZWNJ {
+		return zwnjBonus
+	}
+	return 0
 }
 
 func matchesPinned(runes []rune, pinned map[int]rune) bool {
@@ -250,7 +316,12 @@ func (d *Decoder) candidatesLocked(wi WordInput, limit int) []Candidate {
 		limit = d.cfg.MaxCandidates
 	}
 	if wi.ExactText != "" {
-		return []Candidate{{Word: wi.ExactText, Score: 0}}
+		id := d.wordIDLocked(wi.ExactText)
+		lp := 0.0
+		if id != data.UnknownID {
+			lp = float64(d.lm.UniLP[id])
+		}
+		return []Candidate{{Word: wi.ExactText, WordID: id, LMScore: lp, ChScore: 0, Score: lp}}
 	}
 	sig := wi.Sig
 	if sig == "" {
@@ -259,33 +330,62 @@ func (d *Decoder) candidatesLocked(wi WordInput, limit int) []Candidate {
 
 	seen := make(map[string]int, limit*2)
 	cands := make([]Candidate, 0, limit*2)
-	add := func(w string, score float64, slip bool) {
-		if pos, ok := seen[w]; ok {
-			if score > cands[pos].Score {
-				cands[pos].Score = score
-				cands[pos].Slip = slip
+	add := func(c Candidate) {
+		if pos, ok := seen[c.Word]; ok {
+			if c.Score > cands[pos].Score {
+				cands[pos] = c
 			}
 			return
 		}
-		seen[w] = len(cands)
-		cands = append(cands, Candidate{Word: w, Score: score, Slip: slip})
+		seen[c.Word] = len(cands)
+		cands = append(cands, c)
 	}
 
 	// 1. Exact key-for-key matches.
+	// When AutoZWNJ is enabled, merge duplicate ZWNJ/non-ZWNJ spellings of the exact same word
+	// so they don't waste beam slots, ALWAYS keeping the highest-frequency variant's WordID
+	// for trigram scoring, and only preferring the ZWNJ display form when it is genuinely
+	// attested (within 3.2 log-prob of the non-ZWNJ form — filtering glitches like "ک‌م"/"ام‌روز").
+	exactBest := make(map[string]int, limit*2)
 	for _, idx := range d.exact[sig] {
 		dw := d.words[idx]
 		if !matchesPinned(dw.runes, wi.Pinned) {
 			continue
 		}
-		add(dw.word, d.unigramScoreLocked(idx), false)
+		lp := float64(dw.uniLP)
+		if d.cfg.AutoZWNJ {
+			nz := string(dw.runes)
+			if pos, dup := exactBest[nz]; dup {
+				prev := &cands[pos]
+				// Remember: d.exact[sig] is sorted descending by uniLP, so prev.LMScore >= lp.
+				if dw.hasZWNJ && lp >= prev.LMScore-3.2 && dw.uniLP > -12.8 {
+					prev.Word = dw.word
+					prev.ChScore = zwnjBonus * 0.25
+				}
+				prev.LMScore = logSumExp(prev.LMScore, lp)
+				prev.Score = d.cfg.LMWeight*prev.LMScore + prev.ChScore
+				continue
+			}
+			exactBest[nz] = len(cands)
+		}
+		ch := 0.0
+		if d.cfg.AutoZWNJ && dw.hasZWNJ && dw.uniLP > -12.8 {
+			ch = zwnjBonus * 0.25
+		}
+		add(Candidate{
+			Word:    dw.word,
+			WordID:  dw.id,
+			LMScore: lp,
+			ChScore: ch,
+			Score:   d.cfg.LMWeight*lp + ch,
+		})
 		if len(cands) >= limit*2 {
 			break
 		}
 	}
 
-	// 2. If still typing (not finished) and exact matches are scarce, peek prefix matches
-	// and truncate them to the typed length so live typing looks natural instead of gibberish.
-	if !wi.Finished && len(cands) < 3 {
+	// 2. Prefix completion while still typing so live input reads smoothly.
+	if !wi.Finished && len(cands) < 4 {
 		node := d.root
 		for i := 0; i < len(sig) && node != nil; i++ {
 			node = node.children[sig[i]]
@@ -297,20 +397,51 @@ func (d *Decoder) candidatesLocked(wi WordInput, limit int) []Candidate {
 					continue
 				}
 				prefixStr := string(dw.runes[:len(sig)])
-				add(prefixStr, d.unigramScoreLocked(idx)+penPrefix-0.1*float64(len(dw.runes)-len(sig)), false)
+				lp := float64(dw.uniLP)
+				ch := penPrefix - 0.08*float64(len(dw.runes)-len(sig))
+				add(Candidate{
+					Word:    prefixStr,
+					WordID:  data.UnknownID,
+					LMScore: lp,
+					ChScore: ch,
+					Score:   d.cfg.LMWeight*lp + ch,
+				})
 			}
 		}
 	}
 
-	// 3. Typing-slip tolerance (1 edit distance) on finished words or when no exact match exists.
-	if d.cfg.EnableSlips && len(sig) >= 2 && len(sig) <= 24 && (wi.Finished || len(cands) == 0) && len(wi.Pinned) == 0 {
-		d.addSlipCandidatesLocked(sig, add)
+	// 3. Morphological affix recovery when exact matches are missing or weak.
+	if len(wi.Pinned) == 0 && len(sig) >= 4 && (len(cands) == 0 || cands[0].LMScore < -11.5) {
+		d.addMorphCandidatesLocked(sig, add)
 	}
 
-	// 4. Fallback to raw home-row letters if nothing matched.
+	// 4. Missing-space word splitting (e.g. "اینکار" -> "این کار").
+	if d.cfg.EnableSplit && wi.Finished && len(wi.Pinned) == 0 && len(sig) >= 3 && len(sig) <= 18 {
+		if len(cands) == 0 || cands[0].LMScore < -9.2 {
+			d.addSplitCandidatesLocked(sig, add)
+		}
+	}
+
+	// 5. Typing-slip tolerance (1 edit distance).
+	// Length-changing slips are expensive when exact matches already exist so valid words
+	// (e.g. نظرم / نیستی / حمامم) are not overwritten by shorter frequent words.
+	if d.cfg.EnableSlips && len(sig) >= 2 && len(sig) <= 24 && len(wi.Pinned) == 0 {
+		hasExact := len(cands) > 0
+		if wi.Finished || !hasExact {
+			d.addSlipCandidatesLocked(sig, hasExact, add)
+		}
+	}
+
+	// 6. Fallback to primary home-row letters if nothing matched.
 	if len(cands) == 0 {
 		fb := d.layout.FallbackText(sig, wi.Pinned)
-		add(fb, -25.0, false)
+		add(Candidate{
+			Word:    fb,
+			WordID:  data.UnknownID,
+			LMScore: -20.0,
+			ChScore: -10.0,
+			Score:   -30.0,
+		})
 	}
 
 	sort.Slice(cands, func(i, j int) bool {
@@ -325,19 +456,122 @@ func (d *Decoder) candidatesLocked(wi WordInput, limit int) []Candidate {
 	return cands
 }
 
-func (d *Decoder) addSlipCandidatesLocked(sig string, add func(string, float64, bool)) {
+func (d *Decoder) addMorphCandidatesLocked(sig string, add func(Candidate)) {
+	for _, pref := range morphPrefixes {
+		psig, ok := d.layout.Encode(pref)
+		if !ok || !strings.HasPrefix(sig, psig) || len(sig)-len(psig) < 2 {
+			continue
+		}
+		rest := sig[len(psig):]
+		for i, idx := range d.exact[rest] {
+			if i >= 2 {
+				break
+			}
+			dw := d.words[idx]
+			word := pref + dw.word
+			lp := float64(dw.uniLP) - 1.2
+			ch := penMorph + zwnjBonus
+			add(Candidate{Word: word, WordID: data.UnknownID, LMScore: lp, ChScore: ch, Score: d.cfg.LMWeight*lp + ch})
+		}
+	}
+	for _, suf := range morphSuffixes {
+		ssig, ok := d.layout.Encode(suf)
+		if !ok || !strings.HasSuffix(sig, ssig) || len(sig)-len(ssig) < 2 {
+			continue
+		}
+		stem := sig[:len(sig)-len(ssig)]
+		for i, idx := range d.exact[stem] {
+			if i >= 2 {
+				break
+			}
+			dw := d.words[idx]
+			sep := ""
+			if (suf == "ها" || suf == "های" || suf == "هایی" || suf == "هایم" || suf == "هایت" || suf == "هایش" || suf == "تر" || suf == "ترین") && d.cfg.AutoZWNJ {
+				sep = string(keymap.ZWNJ)
+			}
+			word := dw.word + sep + suf
+			lp := float64(dw.uniLP) - 1.0
+			ch := penMorph
+			if sep != "" {
+				ch += zwnjBonus * 0.5
+			}
+			add(Candidate{Word: word, WordID: data.UnknownID, LMScore: lp, ChScore: ch, Score: d.cfg.LMWeight*lp + ch})
+		}
+	}
+}
+
+func (d *Decoder) addSplitCandidatesLocked(sig string, add func(Candidate)) {
+	n := len(sig)
+	for k := 1; k < n; k++ {
+		left, right := sig[:k], sig[k:]
+		ls, rs := d.exact[left], d.exact[right]
+		if len(ls) == 0 || len(rs) == 0 {
+			continue
+		}
+		maxL := min(2, len(ls))
+		maxR := min(2, len(rs))
+		for i := 0; i < maxL; i++ {
+			dw1 := d.words[ls[i]]
+			if dw1.uniLP < -10.5 {
+				continue
+			}
+			for j := 0; j < maxR; j++ {
+				dw2 := d.words[rs[j]]
+				if dw2.uniLP < -10.5 {
+					continue
+				}
+				lp := float64(dw1.uniLP)
+				if dw1.id != data.UnknownID && dw2.id != data.UnknownID {
+					lp += d.lm.ScoreBigram(dw1.id, dw2.id)
+				} else {
+					lp += float64(dw2.uniLP)
+				}
+				ch := penSplit + d.zwnjBonusLocked(dw1) + d.zwnjBonusLocked(dw2)
+				add(Candidate{
+					Word:      dw1.word + " " + dw2.word,
+					WordID:    data.UnknownID,
+					LMScore:   lp,
+					ChScore:   ch,
+					Score:     d.cfg.LMWeight*lp + ch,
+					Split:     true,
+					SplitPair: [2]string{dw1.word, dw2.word},
+					SplitIDs:  [2]uint32{dw1.id, dw2.id},
+				})
+			}
+		}
+	}
+}
+
+func (d *Decoder) addSlipCandidatesLocked(sig string, hasExact bool, add func(Candidate)) {
 	n := len(sig)
 	buf := []byte(sig)
+	// Slightly gentler penalties when there is no exact match at all.
+	adjPen, trPen, dblPen, extPen, misPen := penAdjacent, penTranspose, penDouble, penExtra, penMissing
+	if !hasExact {
+		adjPen += 2.2
+		trPen += 2.2
+		dblPen += 2.0
+		extPen += 2.5
+		misPen += 2.5
+	}
 	trySig := func(s string, pen float64) {
 		list := d.exact[s]
 		if len(list) == 0 {
 			return
 		}
-		for i, idx := range list {
-			if i >= 3 {
-				break
-			}
-			add(d.words[idx].word, d.unigramScoreLocked(idx)+pen, true)
+		lim := min(3, len(list))
+		for i := 0; i < lim; i++ {
+			dw := d.words[list[i]]
+			lp := float64(dw.uniLP)
+			ch := pen + d.zwnjBonusLocked(dw)*0.25
+			add(Candidate{
+				Word:    dw.word,
+				WordID:  dw.id,
+				LMScore: lp,
+				ChScore: ch,
+				Score:   d.cfg.LMWeight*lp + ch,
+				Slip:    true,
+			})
 		}
 	}
 
@@ -346,7 +580,7 @@ func (d *Decoder) addSlipCandidatesLocked(sig string, add func(string, float64, 
 		orig := buf[i]
 		for _, nb := range d.layout.Neighbors[orig] {
 			buf[i] = nb
-			trySig(string(buf), penAdjacent)
+			trySig(string(buf), adjPen)
 		}
 		buf[i] = orig
 	}
@@ -357,34 +591,39 @@ func (d *Decoder) addSlipCandidatesLocked(sig string, add func(string, float64, 
 			continue
 		}
 		buf[i], buf[i+1] = buf[i+1], buf[i]
-		trySig(string(buf), penTranspose)
+		trySig(string(buf), trPen)
 		buf[i], buf[i+1] = buf[i+1], buf[i]
 	}
 
 	// Extra key (deletion from typed)
 	if n >= 3 {
 		for i := 0; i < n; i++ {
-			pen := penExtra
+			pen := extPen
 			if (i > 0 && sig[i] == sig[i-1]) || (i+1 < n && sig[i] == sig[i+1]) {
-				pen = penDouble
+				pen = dblPen
 			}
 			trySig(sig[:i]+sig[i+1:], pen)
 		}
 	}
 
-	// Missing key (insertion into typed) - only if we still want recovery on >=3 chars
-	if n >= 3 && n <= 12 {
+	// Missing key (insertion into typed)
+	if n >= 3 && n <= 12 && !hasExact {
 		home := d.layout.HomeKeys
 		for i := 0; i <= n; i++ {
 			for j := 0; j < len(home); j++ {
-				trySig(sig[:i]+string(home[j])+sig[i:], penMissing)
+				trySig(sig[:i]+string(home[j])+sig[i:], misPen)
 			}
 		}
 	}
 }
 
-// DecodeLine runs beam search over the given words and returns the top line hypotheses.
+// DecodeLine runs trigram beam search over the given words and returns top line hypotheses.
 func (d *Decoder) DecodeLine(words []WordInput, limit int) []LineCandidate {
+	return d.DecodeLineFinal(words, limit, false)
+}
+
+// DecodeLineFinal runs trigram beam search, optionally adding EOS probability at the line end.
+func (d *Decoder) DecodeLineFinal(words []WordInput, limit int, isEnd bool) []LineCandidate {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 
@@ -396,41 +635,117 @@ func (d *Decoder) DecodeLine(words []WordInput, limit int) []LineCandidate {
 		beamW = limit
 	}
 	if limit <= 0 {
-		limit = 6
+		limit = 8
 	}
+	lam := d.cfg.LMWeight
 
+	type histKey struct {
+		p2, p1 uint32
+	}
 	type state struct {
-		seq   []string
-		score float64
+		seq      []string
+		p2, p1   uint32
+		s2, s1   string
+		lmScore  float64
+		chScore  float64
+		total    float64
 	}
-	beam := []state{{seq: make([]string, 0, len(words)), score: 0}}
 
-	for _, wi := range words {
+	beam := []state{{
+		seq: make([]string, 0, len(words)),
+		p2:  data.BOSID,
+		p1:  data.BOSID,
+		s2:  "",
+		s1:  "",
+	}}
+
+	for wiIdx, wi := range words {
 		cands := d.candidatesLocked(wi, d.cfg.MaxCandidates)
 		if len(cands) == 0 {
-			cands = []Candidate{{Word: "", Score: 0}}
+			cands = []Candidate{{Word: "", WordID: data.UnknownID}}
 		}
+		lastStep := wiIdx == len(words)-1
 		next := make([]state, 0, len(beam)*len(cands))
 		for _, st := range beam {
-			prev := ""
-			if len(st.seq) > 0 {
-				prev = st.seq[len(st.seq)-1]
-			}
 			for _, c := range cands {
 				ns := make([]string, len(st.seq)+1)
 				copy(ns, st.seq)
 				ns[len(st.seq)] = c.Word
-				sc := st.score + c.Score + d.bigramBonusLocked(prev, c.Word)
-				next = append(next, state{seq: ns, score: sc})
+
+				var stepLM float64
+				var np2, np1 uint32
+				var ns2, ns1 string
+
+				if c.Split {
+					idA, idB := c.SplitIDs[0], c.SplitIDs[1]
+					wA, wB := c.SplitPair[0], c.SplitPair[1]
+					if idA != data.UnknownID {
+						stepLM += d.lm.ScoreTrigram(st.p2, st.p1, idA)
+					} else {
+						stepLM += oovPenalty
+					}
+					stepLM += d.learnedBonusLocked(st.s2, st.s1, wA)
+					if idB != data.UnknownID {
+						stepLM += d.lm.ScoreTrigram(st.p1, idA, idB)
+					} else {
+						stepLM += oovPenalty
+					}
+					stepLM += d.learnedBonusLocked(st.s1, wA, wB)
+					np2, np1 = idA, idB
+					ns2, ns1 = wA, wB
+				} else {
+					stepLM = d.lmStepLocked(st.p2, st.p1, st.s2, st.s1, c)
+					np2, np1 = st.p1, c.WordID
+					ns2, ns1 = st.s1, c.Word
+				}
+
+				if lastStep && isEnd && np1 != data.UnknownID {
+					stepLM += d.lm.ScoreTrigram(np2, np1, data.EOSID) * 0.45
+				}
+
+				nlm := st.lmScore + stepLM
+				nch := st.chScore + c.ChScore
+				next = append(next, state{
+					seq:     ns,
+					p2:      np2,
+					p1:      np1,
+					s2:      ns2,
+					s1:      ns1,
+					lmScore: nlm,
+					chScore: nch,
+					total:   lam*nlm + nch,
+				})
 			}
 		}
+
 		sort.Slice(next, func(i, j int) bool {
-			return next[i].score > next[j].score
+			return next[i].total > next[j].total
 		})
-		if len(next) > beamW {
-			next = next[:beamW]
+
+		if !lastStep {
+			// Recombine identical (p2, p1) trigram histories for stronger beam diversity.
+			kept := make([]state, 0, beamW)
+			seen := make(map[histKey]struct{}, beamW)
+			for _, st := range next {
+				if st.p2 != data.UnknownID && st.p1 != data.UnknownID {
+					hk := histKey{st.p2, st.p1}
+					if _, dup := seen[hk]; dup {
+						continue
+					}
+					seen[hk] = struct{}{}
+				}
+				kept = append(kept, st)
+				if len(kept) >= beamW {
+					break
+				}
+			}
+			beam = kept
+		} else {
+			if len(next) > beamW {
+				next = next[:beamW]
+			}
+			beam = next
 		}
-		beam = next
 	}
 
 	if len(beam) > limit {
@@ -438,12 +753,17 @@ func (d *Decoder) DecodeLine(words []WordInput, limit int) []LineCandidate {
 	}
 	out := make([]LineCandidate, len(beam))
 	for i, st := range beam {
-		out[i] = LineCandidate{Words: st.seq, Score: st.score}
+		out[i] = LineCandidate{
+			Words:   st.seq,
+			LMScore: st.lmScore,
+			ChScore: st.chScore,
+			Score:   st.total,
+		}
 	}
 	return out
 }
 
-// DecodeKeysSpaceSeparated is a convenience helper for CLI & tests.
+// DecodeKeysSpaceSeparated is a convenience helper for CLI & benchmarks.
 func (d *Decoder) DecodeKeysSpaceSeparated(line string) (string, []LineCandidate) {
 	fields := strings.Fields(line)
 	if len(fields) == 0 {
@@ -453,14 +773,14 @@ func (d *Decoder) DecodeKeysSpaceSeparated(line string) (string, []LineCandidate
 	for i, f := range fields {
 		wis[i] = WordInput{Sig: f, Finished: true}
 	}
-	hyps := d.DecodeLine(wis, 6)
+	hyps := d.DecodeLineFinal(wis, 8, true)
 	if len(hyps) == 0 {
 		return "", nil
 	}
 	return strings.Join(hyps[0].Words, " "), hyps
 }
 
-// WordAlternatives returns ranked alternatives for words[idx] given surrounding context.
+// WordAlternatives returns ranked alternatives for words[idx] given surrounding trigram context.
 func (d *Decoder) WordAlternatives(words []WordInput, idx int, limit int) []string {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
@@ -475,12 +795,32 @@ func (d *Decoder) WordAlternatives(words []WordInput, idx int, limit int) []stri
 	wi.Finished = true
 	cands := d.candidatesLocked(wi, limit*2)
 
-	prev := ""
-	if idx > 0 {
-		prev = words[idx-1].ExactText
+	prev2Str, prev1Str := "", ""
+	prev2ID, prev1ID := data.BOSID, data.BOSID
+	if idx >= 1 {
+		prev1Str = words[idx-1].ExactText
+		prev1ID = d.wordIDLocked(prev1Str)
 	}
+	if idx >= 2 {
+		prev2Str = words[idx-2].ExactText
+		prev2ID = d.wordIDLocked(prev2Str)
+	}
+	nextID := data.UnknownID
+	nextStr := ""
+	if idx+1 < len(words) && words[idx+1].ExactText != "" {
+		nextStr = words[idx+1].ExactText
+		nextID = d.wordIDLocked(nextStr)
+	}
+
+	lam := d.cfg.LMWeight
 	for i := range cands {
-		cands[i].Score += d.bigramBonusLocked(prev, cands[i].Word)
+		lmSc := d.lmStepLocked(prev2ID, prev1ID, prev2Str, prev1Str, cands[i])
+		if nextID != data.UnknownID && cands[i].WordID != data.UnknownID {
+			lmSc += d.lm.ScoreTrigram(prev1ID, cands[i].WordID, nextID)
+		} else if nextStr != "" {
+			lmSc += d.learnedBonusLocked(prev1Str, cands[i].Word, nextStr)
+		}
+		cands[i].Score = lam*lmSc + cands[i].ChScore
 	}
 	sort.Slice(cands, func(i, j int) bool {
 		return cands[i].Score > cands[j].Score
@@ -496,7 +836,7 @@ func (d *Decoder) WordAlternatives(words []WordInput, idx int, limit int) []stri
 	return out
 }
 
-// LearnLine records a finished Persian line into the local personal model.
+// LearnLine records a finished Persian line into the local personal unigram/bigram/trigram model.
 func (d *Decoder) LearnLine(line string) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -507,37 +847,49 @@ func (d *Decoder) LearnLine(line string) {
 	if len(fields) == 0 {
 		return
 	}
-	prev := ""
+	prev2, prev1 := "", ""
 	dirty := false
 	for _, raw := range fields {
 		w := strings.Trim(keymap.NormalizeWord(raw), ".,،؛:؟!()[]{}«»\"'/-")
 		if len([]rune(w)) < 2 {
-			prev = ""
+			prev2, prev1 = prev1, ""
 			continue
 		}
 		if _, ok := d.layout.Encode(w); !ok {
-			prev = ""
+			prev2, prev1 = prev1, ""
 			continue
 		}
 		d.learned.Words[w]++
+		lc := d.learned.Words[w]
+		lp := float32(math.Min(-5.2, -10.8+math.Log1p(float64(lc))*1.15))
 		if idx, exists := d.wordIdx[w]; exists {
-			d.words[idx].count += 2500
-			d.total += 2500
+			if lp > d.words[idx].uniLP {
+				d.words[idx].uniLP = lp
+			} else {
+				d.words[idx].uniLP += 0.08
+			}
 		} else {
-			newIdx := d.addWordLocked(w, 2500)
+			newIdx := d.addWordLocked(w, d.wordIDLocked(w), lp)
 			if newIdx >= 0 {
 				if sig, ok := d.layout.Encode(w); ok {
 					d.exact[sig] = append(d.exact[sig], newIdx)
 				}
 			}
 		}
-		if prev != "" {
-			if d.learned.Bigrams[prev] == nil {
-				d.learned.Bigrams[prev] = make(map[string]int)
+		if prev1 != "" {
+			if d.learned.Bigrams[prev1] == nil {
+				d.learned.Bigrams[prev1] = make(map[string]int)
 			}
-			d.learned.Bigrams[prev][w]++
+			d.learned.Bigrams[prev1][w]++
 		}
-		prev = w
+		if prev2 != "" && prev1 != "" {
+			tk := prev2 + "\t" + prev1
+			if d.learned.Trigrams[tk] == nil {
+				d.learned.Trigrams[tk] = make(map[string]int)
+			}
+			d.learned.Trigrams[tk][w]++
+		}
+		prev2, prev1 = prev1, w
 		dirty = true
 	}
 	if dirty {
@@ -546,47 +898,11 @@ func (d *Decoder) LearnLine(line string) {
 	}
 }
 
-// ClearLearned deletes all locally learned words and typed logs.
+// ClearLearned deletes all locally learned words, n-grams, and typed logs.
 func (d *Decoder) ClearLearned() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.learned = newLearnedData()
 	_ = os.Remove(learnedPath())
 	_ = os.Remove(typedLogPath())
-}
-
-// starterBigrams provides high-signal Persian bigram bonuses before the user builds personal history.
-func starterBigrams() map[string]map[string]float64 {
-	return map[string]map[string]float64{
-		"سلام":   {"خوبی": 2.2, "چطوری": 2.2, "عزیزم": 1.8, "دوستان": 1.8, "بچه‌ها": 1.8, "صبح": 1.5, "شب": 1.5},
-		"من":     {"می‌خوام": 1.8, "می‌خواهم": 1.6, "می‌دونم": 1.8, "نمی‌دونم": 1.8, "می‌تونم": 1.7, "نمی‌تونم": 1.7, "هستم": 1.6, "بودم": 1.6, "دارم": 1.6, "فکر": 1.5, "الان": 1.3, "هم": 1.4, "که": 1.2, "به": 1.2, "از": 1.2},
-		"تو":     {"چطوری": 1.7, "خوبی": 1.7, "هستی": 1.6, "داری": 1.6, "می‌تونی": 1.6, "می‌خوای": 1.6, "می‌دونی": 1.6, "هم": 1.3, "رو": 1.4},
-		"خیلی":   {"خوب": 2.2, "خوبه": 2.2, "زیاد": 2.0, "ممنون": 2.4, "ممنونم": 2.3, "عالی": 2.0, "عالیه": 2.0, "سخت": 1.6, "سخته": 1.6, "راحت": 1.5, "مهمه": 1.6, "مهم": 1.6, "جالبه": 1.6, "جالب": 1.6, "خوشحالم": 1.8, "دوستت": 1.6},
-		"فکر":    {"می‌کنم": 2.5, "کنم": 2.3, "می‌کنی": 2.0, "کنی": 1.8, "می‌کردم": 2.0, "نمی‌کنم": 2.0, "نکنم": 1.8},
-		"دوست":   {"دارم": 2.4, "داری": 2.2, "داره": 2.0, "داریم": 1.8, "ندارم": 2.0},
-		"دوستت":  {"دارم": 2.8},
-		"خواهش":  {"می‌کنم": 2.8},
-		"دستت":   {"درد": 2.8},
-		"درد":    {"نکنه": 2.6, "می‌کنه": 2.2},
-		"خسته":   {"نباشی": 2.8, "نباشید": 2.6, "شدم": 2.2},
-		"موفق":   {"باشی": 2.8, "باشید": 2.6},
-		"صبح":    {"بخیر": 2.8, "به": 1.6},
-		"شب":     {"بخیر": 2.8, "به": 1.6},
-		"به":     {"نظر": 2.0, "نظرم": 2.2, "خاطر": 2.2, "هر": 1.6, "طور": 1.6, "زودی": 1.8, "خوبی": 1.8, "راحتی": 1.8, "سادگی": 1.6, "جای": 1.8, "معنی": 1.6, "عنوان": 1.8},
-		"در":     {"حال": 2.0, "مورد": 2.2, "واقع": 2.2, "نهایت": 2.0, "باره": 1.8, "حقیقت": 2.0, "کل": 1.8, "ضمن": 1.8, "نتیجه": 2.0},
-		"از":     {"این": 1.6, "اون": 1.6, "نظر": 1.6, "شما": 1.5, "تو": 1.4, "من": 1.4, "طرف": 1.6, "اول": 1.6, "قبل": 1.6},
-		"با":     {"هم": 2.0, "این": 1.5, "من": 1.4, "تو": 1.4, "شما": 1.4, "کیفیت": 1.6, "سرعت": 1.6},
-		"این":    {"کار": 2.0, "موضوع": 1.8, "برنامه": 1.8, "پروژه": 1.8, "کیبورد": 2.0, "روش": 1.8, "طوری": 1.6, "قدر": 1.8, "همه": 1.6, "جوری": 1.6},
-		"برای":   {"اینکه": 2.4, "همین": 2.2, "من": 1.5, "تو": 1.5, "شما": 1.5, "ویندوز": 1.8, "فارسی": 1.8, "همه": 1.6},
-		"هوش":    {"مصنوعی": 2.8},
-		"زبان":   {"فارسی": 2.8, "انگلیسی": 2.4},
-		"کیبورد": {"فارسی": 2.5},
-		"چیز":    {"دیگه‌ای": 2.0, "خوبی": 1.8, "جدیدی": 1.8},
-		"هیچ":    {"کس": 2.4, "وقت": 2.4, "چیز": 2.4, "چیزی": 2.4, "کدوم": 2.0, "مشکلی": 2.2},
-		"همه":    {"چیز": 2.5, "چی": 2.5, "کس": 2.0, "جا": 2.0},
-		"یه":     {"کم": 2.2, "ذره": 2.2, "لحظه": 2.2, "دقیقه": 2.2, "سوال": 2.0, "چیز": 2.2, "چیزی": 2.2, "نفر": 2.0, "بار": 2.0, "روز": 1.8, "کمی": 1.8},
-		"چه":     {"خبر": 2.8, "خبری": 2.4, "طور": 2.2, "طوری": 2.2, "کار": 2.0, "کاری": 2.0, "جالب": 2.0, "خوب": 1.8, "خوبه": 1.8, "شد": 2.0, "شده": 2.0, "می‌شه": 1.8, "قدر": 2.2},
-		"می":     {"کنم": 2.2, "کنی": 2.0, "شه": 2.2, "شود": 2.2, "خوام": 2.2, "خواهم": 2.0, "دونم": 2.2, "دانم": 2.0, "تونم": 2.2, "رم": 2.0, "گم": 2.0},
-		"نمی":    {"کنم": 2.2, "شه": 2.2, "شود": 2.2, "خوام": 2.2, "دونم": 2.4, "دانم": 2.2, "تونم": 2.2},
-	}
 }

@@ -10,43 +10,59 @@ import (
 type Config struct {
 	Layout        string  `json:"layout"`         // "isiri10", "isiri11", or "legacy10"
 	EnableSlips   bool    `json:"enable_slips"`   // allow 1-key typing slip correction
-	EnableLearn   bool    `json:"enable_learn"`   // learn user words & bigrams locally
+	EnableSplit   bool    `json:"enable_split"`   // allow missing-space word splitting
+	EnableLearn   bool    `json:"enable_learn"`   // learn user words, bigrams & trigrams locally
 	ShowOverlay   bool    `json:"show_overlay"`   // show floating RTL candidate bar
 	AutoZWNJ      bool    `json:"auto_zwnj"`      // prefer words with proper ZWNJ
 	StartEnabled  bool    `json:"start_enabled"`  // start keyboard active on launch
-	LLM           LLMConf `json:"llm"`
 	DoubleTapMs   int     `json:"double_tap_ms"`  // Right Alt double-tap window
 	BeamWidth     int     `json:"beam_width"`     // sentence beam search width
 	MaxCandidates int     `json:"max_candidates"` // max candidates per word
+	LMWeight      float64 `json:"lm_weight"`      // exponent lambda on P(text)
+	LLM           LLMConf `json:"llm"`
 }
 
-// LLMConf configures an optional local LLM reranker (Ollama or OpenAI-compatible).
+// LLMConf configures an optional local neural language model scorer.
+// Recommended: provider="llamacpp" with Qwen3-0.6B-Q8_0.gguf or Qwen3-1.7B-Q8_0.gguf
+// for exact token log-probability scoring identical in spirit to macOS naimer-keyboard.
 type LLMConf struct {
-	Enabled   bool   `json:"enabled"`
-	Provider  string `json:"provider"`   // "ollama" or "openai"
-	BaseURL   string `json:"base_url"`   // e.g. "http://127.0.0.1:11434"
-	Model     string `json:"model"`      // e.g. "qwen2.5:1.5b" or "qwen3:0.6b"
-	TimeoutMs int    `json:"timeout_ms"` // request timeout in ms
+	Enabled    bool    `json:"enabled"`
+	Provider   string  `json:"provider"`     // "llamacpp" (exact logprob), "ollama", or "openai"
+	BaseURL    string  `json:"base_url"`     // e.g. "http://127.0.0.1:8080" (llama-server) or "http://127.0.0.1:11434" (ollama)
+	Model      string  `json:"model"`        // model name for ollama/openai (unused by single-model llama-server)
+	TimeoutMs  int     `json:"timeout_ms"`   // request timeout in ms
+	Shortlist  int     `json:"shortlist"`    // top N beam hypotheses scored by neural LM (default 8)
+	Weight     float64 `json:"weight"`       // weight of neural LM logP vs statistical trigram (0..1, default 0.88)
+	AutoStart  bool    `json:"auto_start"`   // auto-start bundled llama-server if binary & model exist
+	ServerPath string  `json:"server_path"`  // optional explicit path to llama-server.exe
+	ModelPath  string  `json:"model_path"`   // optional explicit path to .gguf model file
+	Threads    int     `json:"threads"`      // CPU threads for auto-started llama-server (0 = auto)
 }
 
-// Default returns sensible defaults.
+// Default returns sensible high-accuracy defaults.
 func Default() Config {
 	return Config{
 		Layout:        "isiri10",
 		EnableSlips:   true,
+		EnableSplit:   true,
 		EnableLearn:   true,
 		ShowOverlay:   true,
 		AutoZWNJ:      true,
 		StartEnabled:  false,
 		DoubleTapMs:   360,
-		BeamWidth:     16,
-		MaxCandidates: 12,
+		BeamWidth:     36,
+		MaxCandidates: 24,
+		LMWeight:      0.93,
 		LLM: LLMConf{
 			Enabled:   false,
-			Provider:  "ollama",
-			BaseURL:   "http://127.0.0.1:11434",
-			Model:     "qwen2.5:1.5b",
-			TimeoutMs: 450,
+			Provider:  "llamacpp",
+			BaseURL:   "http://127.0.0.1:8080",
+			Model:     "Qwen3-0.6B-Q8_0.gguf",
+			TimeoutMs: 600,
+			Shortlist: 8,
+			Weight:    0.88,
+			AutoStart: true,
+			Threads:   0,
 		},
 	}
 }
@@ -61,6 +77,11 @@ func Dir() string {
 	}
 	home, _ := os.UserHomeDir()
 	return filepath.Join(home, ".naimer-fa")
+}
+
+// ModelsDir returns the directory where optional GGUF models are stored.
+func ModelsDir() string {
+	return filepath.Join(Dir(), "models")
 }
 
 // SettingsPath returns the path to settings.json.
@@ -82,14 +103,26 @@ func Load() Config {
 	if cfg.DoubleTapMs < 120 || cfg.DoubleTapMs > 1000 {
 		cfg.DoubleTapMs = 360
 	}
-	if cfg.BeamWidth < 4 || cfg.BeamWidth > 64 {
-		cfg.BeamWidth = 16
+	if cfg.BeamWidth < 4 || cfg.BeamWidth > 96 {
+		cfg.BeamWidth = 28
 	}
-	if cfg.MaxCandidates < 3 || cfg.MaxCandidates > 32 {
-		cfg.MaxCandidates = 12
+	if cfg.MaxCandidates < 4 || cfg.MaxCandidates > 48 {
+		cfg.MaxCandidates = 18
 	}
-	if cfg.LLM.TimeoutMs < 100 || cfg.LLM.TimeoutMs > 5000 {
-		cfg.LLM.TimeoutMs = 450
+	if cfg.LMWeight < 0.2 || cfg.LMWeight > 2.0 {
+		cfg.LMWeight = 0.93
+	}
+	if cfg.LLM.TimeoutMs < 100 || cfg.LLM.TimeoutMs > 10000 {
+		cfg.LLM.TimeoutMs = 600
+	}
+	if cfg.LLM.Shortlist < 2 || cfg.LLM.Shortlist > 24 {
+		cfg.LLM.Shortlist = 8
+	}
+	if cfg.LLM.Weight <= 0 || cfg.LLM.Weight > 1.0 {
+		cfg.LLM.Weight = 0.88
+	}
+	if cfg.LLM.Provider == "" {
+		cfg.LLM.Provider = "llamacpp"
 	}
 	return cfg
 }
