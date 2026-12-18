@@ -309,10 +309,10 @@ func (a *App) removeTrayIcon() {
 
 func (a *App) buildNID() notifyIconDataW {
 	icon := a.iconOff
-	tip := "Naimer FA v0.4 — غیرفعال (Alt راست ×۲)"
+	tip := "Naimer FA v0.5 — غیرفعال (Alt راست ×۲)"
 	if a.enabled.Load() {
 		icon = a.iconOn
-		tip = "Naimer FA v0.4 — فعال (۱۰ کلید فارسی)"
+		tip = "Naimer FA v0.5 — فعال (۱۰ کلید فارسی)"
 	}
 	nid := notifyIconDataW{
 		CbSize:           uint32(unsafe.Sizeof(notifyIconDataW{})),

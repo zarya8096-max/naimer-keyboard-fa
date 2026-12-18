@@ -41,7 +41,7 @@ type LLMConf struct {
 	Threads    int     `json:"threads"`      // CPU threads for auto-started llama-server (0 = auto)
 }
 
-// Default returns high-accuracy NMLM v3 defaults.
+// Default returns high-accuracy, compact, low-latency NMLM v5 defaults.
 func Default() Config {
 	return Config{
 		Layout:        "isiri10",
@@ -55,9 +55,9 @@ func Default() Config {
 		BeamWidth:     64,
 		MaxCandidates: 32,
 		LMWeight:      0.94,
-		FwdWeight:     0.58,
-		BwdWeight:     0.34,
-		SkipWeight:    0.08,
+		FwdWeight:     0.52,
+		BwdWeight:     0.38,
+		SkipWeight:    0.10,
 		EOSWeight:     0.75,
 		LLM: LLMConf{
 			Enabled:   false,

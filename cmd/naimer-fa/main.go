@@ -15,7 +15,7 @@ import (
 	"github.com/naimer-fa/naimer-fa/internal/keymap"
 )
 
-const version = "0.4.0"
+const version = "0.5.0"
 
 func main() {
 	cliMode := flag.Bool("cli", false, "Run interactive CLI decoder/encoder for testing")
