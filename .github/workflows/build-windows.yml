@@ -1,4 +1,4 @@
-name: Build Windows Release
+name: Build Windows & Linux Releases
 
 on:
   push:
@@ -10,37 +10,30 @@ permissions:
   contents: write
 
 jobs:
-  build:
+  build-windows:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-go@v5
         with:
           go-version: "1.24"
-
       - name: Run tests
         run: go test -v ./...
-
       - name: Run benchmark
         run: go run ./cmd/naimer-fa --bench
-
       - name: Build naimer-fa.exe (GUI, no console)
         env:
           CGO_ENABLED: "0"
           GOOS: windows
           GOARCH: amd64
         run: go build -trimpath -ldflags="-s -w -H windowsgui" -o naimer-fa.exe ./cmd/naimer-fa
-
       - name: Build naimer-fa-cli.exe (with console)
         env:
           CGO_ENABLED: "0"
           GOOS: windows
           GOARCH: amd64
         run: go build -trimpath -ldflags="-s -w" -o naimer-fa-cli.exe ./cmd/naimer-fa
-
-      - name: Upload build artifacts
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
           name: naimer-fa-windows-amd64
           path: |
@@ -48,11 +41,45 @@ jobs:
             naimer-fa-cli.exe
             scripts/setup-neural-windows.ps1
 
-      - name: Create Release on tag
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
         with:
-          files: |
-            naimer-fa.exe
-            naimer-fa-cli.exe
-            scripts/setup-neural-windows.ps1
+          go-version: "1.24"
+      - name: Run tests
+        run: go test -v ./...
+      - name: Build naimer-fa-linux-amd64
+        env:
+          CGO_ENABLED: "0"
+          GOOS: linux
+          GOARCH: amd64
+        run: go build -trimpath -ldflags="-s -w" -o naimer-fa-linux-amd64 ./cmd/naimer-fa
+      - name: Build naimer-fa-linux-arm64
+        env:
+          CGO_ENABLED: "0"
+          GOOS: linux
+          GOARCH: arm64
+        run: go build -trimpath -ldflags="-s -w" -o naimer-fa-linux-arm64 ./cmd/naimer-fa
+      - uses: actions/upload-artifact@v4
+        with:
+          name: naimer-fa-linux
+          path: |
+            naimer-fa-linux-amd64
+            naimer-fa-linux-arm64
+            scripts/install-linux.sh
+            scripts/setup-neural-linux.sh
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-windows, build-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*

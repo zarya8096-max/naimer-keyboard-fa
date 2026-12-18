@@ -70,6 +70,32 @@ sghl lkfd ;skfd
 
 ---
 
+## نحوه استفاده روی لینوکس (X11 و Wayland)
+
+پشتیبانی مستقیم از **Ubuntu / Debian / Fedora / Arch** (معماری `amd64` و `arm64`) از طریق `evdev` و `uinput` بدون نیاز به CGO و بدون تغییر زبان سیستم:
+
+```bash
+# نصب سریع (تنظیم گروه input، udev rule و سرویس systemd کاربری):
+chmod +x install-linux.sh
+./install-linux.sh
+
+# اجرای مستقیم:
+~/.local/bin/naimer-fa
+
+# یا اجرای خودکار در پس‌زمینه:
+systemctl --user enable --now naimer-fa
+```
+
+- **امنیت:** وقتی کیبورد غیرفعال است، هیچ دستگاهی `grab` نمی‌شود و تایپ عادی کاملاً دست‌نخورده است. با **دو بار زدن `Alt` راست** فعال/غیرفعال می‌شود.
+- **تزریق یونیکد فارسی و نیم‌فاصله:** به‌صورت خودکار بهترین روش موجود را انتخاب می‌کند (`wtype` روی Wayland، `xdotool` روی X11، یا `Ctrl+Shift+U` داخلی بدون نیاز به ابزار خارجی و بدون دست زدن به کلیپ‌بورد). قابل تنظیم با متغیر محیطی `NAIMER_FA_INJECTOR=xdotool|wtype|ctrl-u`.
+- **نصب هوش مصنوعی محلی (`llama.cpp` + `Qwen3`) روی لینوکس:**
+  ```bash
+  chmod +x setup-neural-linux.sh
+  ./setup-neural-linux.sh 0.6b   # یا 1.7b برای دقت بالاتر
+  ```
+
+---
+
 ## فعال‌سازی هوش مصنوعی محلی با محاسبه دقیق Log-Probability (برای بالاترین دقت)
 
 برای رسیدن به دقت هم‌سطح نسخه مک (`naimer-keyboard` روی داده‌های دیده‌نشده در [ACCURACY.md](https://github.com/jackn11/naimer-keyboard/blob/main/docs/ACCURACY.md) دقت حدود **۹۷.۲٪** روی ۶۰۰ پیام انگلیسی گزارش کرده است)، می‌توانید موتور **`llama.cpp` + `Qwen3`** را با یک دستور PowerShell نصب کنید:
